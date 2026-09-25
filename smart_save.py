@@ -152,6 +152,48 @@ def _is_valid_local_candidate(name):
     return True
 
 
+
+def extract_strong_delimited_subject(prompt_text):
+    """
+    Conservatively detect a one- or multi-word identity embedded as its own comma-
+    delimited prompt component, e.g.:
+        "... pristine mobile sensor clarity, Soupytime, totally nude, standing ..."
+
+    This targets modular prompt builders where character identity may be inserted
+    in the middle of a larger assembled prompt.
+    """
+    if not prompt_text:
+        return None
+
+    matches = re.finditer(
+        r"(?:^|,)\s*([A-Z][A-Za-z0-9_'’-]{2,}(?:\s+[A-Z][A-Za-z0-9_'’-]{2,}){0,3})\s*,",
+        prompt_text,
+    )
+
+    actions = "|".join(re.escape(action) for action in SINGLE_WORD_SUBJECT_ACTIONS)
+    human_context = re.compile(
+        rf"\b(?:{actions}|nude|naked|dressed|wearing|"
+        r"her|hers|she|his|him|he|their|they|body|face|hair|eyes|"
+        r"hands?|feet|toes?|skin)\b",
+        re.IGNORECASE,
+    )
+
+    for match in matches:
+        candidate = match.group(1)
+
+        if not _is_valid_local_candidate(candidate):
+            continue
+
+        # Require subject/person context shortly after the delimited token.
+        following = prompt_text[match.end():match.end() + 220]
+        if not human_context.search(following):
+            continue
+
+        return sanitize_folder_name(candidate)
+
+    return None
+
+
 def extract_local_subject(prompt_text):
     """
     Conservative local fallback used when Ollama cannot identify the subject.
@@ -178,6 +220,12 @@ def extract_local_subject(prompt_text):
             resolved = sanitize_folder_name(alias_key)
             if _is_valid_local_candidate(resolved):
                 return resolved
+
+    # Modular prompt builders may insert a one-word character identity as its
+    # own comma-delimited component somewhere in the assembled prompt.
+    delimited_subject = extract_strong_delimited_subject(prompt_text)
+    if delimited_subject:
+        return delimited_subject
 
     # Multi-word proper names such as "Caitlin Clark".
     multiword_candidates = re.findall(
@@ -339,6 +387,20 @@ def get_subject_from_ollama(prompt_text, model="llama3.2:3b"):
         cleaned = sanitize_folder_name(
             subject
         )
+
+        # Strong deterministic identity evidence from a modular prompt component
+        # outranks a conflicting Ollama guess (for example a trailing style/LoRA
+        # trigger being mistaken for the subject).
+        delimited_subject = extract_strong_delimited_subject(prompt_text)
+        if (
+            delimited_subject
+            and cleaned.lower() != delimited_subject.lower()
+        ):
+            print(
+                "[SmartSave] Strong delimited subject "
+                f"overrode Ollama result '{cleaned}' -> {delimited_subject}"
+            )
+            return delimited_subject
 
         if (
             cleaned.lower() in BLACKLIST_WORDS

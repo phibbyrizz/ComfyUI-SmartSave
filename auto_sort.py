@@ -280,71 +280,119 @@ def extract_prompt_from_image(filepath, target_dir):
 
     return "", "", None
 
-def _fallback_name_from_prompt(prompt_text):
+
+SUBJECT_CONTEXT_WORDS = (
+    "walking", "walks", "standing", "stands", "sitting", "sits",
+    "posing", "poses", "looking", "looks", "smiling", "smiles",
+    "running", "runs", "turning", "turns", "dancing", "dances",
+    "lying", "kneeling", "holding", "wearing", "dressed",
+    "nude", "naked", "her", "hers", "she", "his", "him", "he",
+    "their", "they", "body", "face", "hair", "eyes", "hand",
+    "hands", "foot", "feet", "toe", "toes", "skin",
+)
+
+
+def _strong_delimited_subject(prompt_text):
     """
-    Conservative fallback used only when metadata recovery is already required.
-    It supports normal multi-word names and single-word handles/LoRA triggers
-    without allowing lowercase action words to become identities.
+    Detect a strong one- or multi-word identity inserted as its own comma-delimited
+    component anywhere in a modular prompt.
+
+    Example:
+        "... pristine mobile sensor clarity, Soupytime, totally nude, standing ..."
+
+    This is deterministic and conservative: each candidate word must be title-cased, the candidate must be non-generic,
+    and it must be followed soon afterward by human/subject context.
     """
     if not prompt_text:
-        return "Unsorted"
+        return None
 
-    # Explicit aliases are the strongest local evidence.
-    for alias_key, alias_value in sorted(
-        ALIASES.items(), key=lambda item: len(item[0]), reverse=True
-    ):
-        phrase = alias_key.replace("_", " ")
-        if re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", prompt_text, re.IGNORECASE):
-            return normalize_entity_name(alias_value)
+    context = "|".join(re.escape(word) for word in SUBJECT_CONTEXT_WORDS)
+    context_re = re.compile(rf"\b(?:{context})\b", re.IGNORECASE)
 
-    # Multi-word proper names.
-    multiword = re.findall(
-        r"\b([A-Z][A-Za-z0-9_'’-]+(?:\s+[A-Z][A-Za-z0-9_'’-]+)+)\b",
+    for match in re.finditer(
+        r"(?:^|,)\s*([A-Z][A-Za-z0-9_'’-]{2,}(?:\s+[A-Z][A-Za-z0-9_'’-]{2,}){0,3})\s*,",
         prompt_text,
-    )
-    ignore_multiword = {
-        "Pov Shot", "Shot On", "Direct On", "Golden Hour",
-    }
-    for candidate in multiword:
-        if candidate not in ignore_multiword:
-            return normalize_entity_name(candidate)
+    ):
+        candidate = match.group(1).strip()
+        normalized = normalize_entity_name(candidate)
+        if normalized == "Unsorted":
+            continue
 
-    # Single-word identity in strong person/action context.
-    # Deliberately case-sensitive: this is what prevents "turned" becoming a name.
-    actions = (
-        "walking|walks|standing|stands|sitting|sits|posing|poses|looking|looks|"
-        "smiling|smiles|running|runs|turning|turns|dancing|dances|lying|kneeling|"
-        "holding|wearing|playfully|casually|confidently|joyfully|glancing|glances"
-    )
-    patterns = [
-        rf"\b([A-Z][A-Za-z0-9_'’-]{{2,}})\s*,\s*(?:with|who|{actions})\b",
-        rf"\b([A-Z][A-Za-z0-9_'’-]{{2,}})\s+(?:{actions})\b",
-        r"\b(?:featuring|starring)\s+([A-Z][A-Za-z0-9_'’-]{2,})\b",
-        r"\b(?:portrait|photo|image|video)\s+of\s+([A-Z][A-Za-z0-9_'’-]{2,})\b",
-    ]
-    ignored_single = {
-        "A", "An", "The", "Pov", "POV", "Shot", "Style", "Username",
-        "Image", "Photo", "Portrait", "Video", "Camera", "Natural",
-        "California", "ComfyUI", "Raw", "Unsorted",
-    }
-    for pattern in patterns:
-        match = re.search(pattern, prompt_text)
-        if match:
-            candidate = match.group(1)
-            if candidate not in ignored_single:
-                return normalize_entity_name(candidate)
+        low = candidate.lower()
+        if low in {
+            "cinematic", "photo", "portrait", "detailed", "masterpiece",
+            "raw", "image", "video", "scene", "frame", "camera",
+        }:
+            continue
 
+        following = prompt_text[match.end():match.end() + 240]
+        if context_re.search(following):
+            return normalized
+
+    return None
+
+
+def _raw_filename_subject_token(filename):
+    """
+    Return the literal subject prefix before SmartSave's numeric generation index.
+    Unlike _filename_subject(), underscores/case are preserved so suspicious
+    lowercase canonical folders can be identified safely.
+    """
+    base = os.path.splitext(os.path.basename(filename))[0]
+    base = re.sub(r"_workflow$", "", base, flags=re.IGNORECASE)
+    return re.sub(r"(_\d+)+_?.*$", "", base).strip("_ ")
+
+
+def _is_suspicious_canonical_subject(filepath, target_dir, filename):
+    """
+    Narrow repair gate for canonical files that look like prior classifier errors.
+
+    We intentionally do NOT re-audit normal canonical names. Only a canonical file
+    whose literal subject prefix is entirely lowercase is eligible for deterministic
+    metadata repair. This covers failures such as 'turned' and 'krea_feet' while
+    preserving the established rule that ordinary canonical folders are trusted.
+    """
+    root, folder_subject = _canonical_location_parts(filepath, target_dir)
+    if not root or not folder_subject:
+        return False
+
+    raw_token = _raw_filename_subject_token(filename)
+    if not raw_token:
+        return False
+
+    if raw_token.lower() in UNSORTED_NAMES:
+        return False
+
+    lookup = raw_token.lower().replace(" ", "_")
+    if lookup in ALIASES:
+        return False
+
+    has_letter = any(ch.isalpha() for ch in raw_token)
+    return has_letter and raw_token == raw_token.lower()
+
+
+def _fallback_name_from_prompt(prompt_text):
+    strong = _strong_delimited_subject(prompt_text)
+    if strong:
+        return strong
+
+    potential_names = re.findall(r"\b([A-Z][a-zA-Z-]+(?:\s+[A-Z][a-zA-Z-]+)*)\b", prompt_text)
+    ignore_words = {
+        "A", "An", "The", "Cinematic", "Photo", "Portrait", "Detailed",
+        "Masterpiece", "Raw", "Unsorted",
+    }
+    valid_names = [n for n in potential_names if n not in ignore_words and len(n) > 2]
+    if valid_names:
+        return normalize_entity_name(valid_names[0])
     return "Unsorted"
 
+
 def query_ollama(prompt_text, model="llama3.2:3b"):
-    """Classify prompt text only when a file actually requires recovery."""
+    """Return Classification so the caller can explain how the decision was made."""
     if not prompt_text or not prompt_text.strip():
         return Classification("Unsorted", "no-prompt", "No usable prompt text was found")
 
-    actor_as_char = re.search(
-        r"\b([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)+)\s+as\s+",
-        prompt_text,
-    )
+    actor_as_char = re.search(r"\b([A-Z][a-zA-Z]+(?:\s+[A-Z][a-zA-Z]+)+)\s+as\s+", prompt_text)
     if actor_as_char:
         return Classification(
             normalize_entity_name(actor_as_char.group(1)),
@@ -352,22 +400,26 @@ def query_ollama(prompt_text, model="llama3.2:3b"):
             "Matched '<Person> as <Character>' pattern",
         )
 
-    cache_key = prompt_text.strip()
-    if cache_key in PROMPT_CACHE:
-        cached = PROMPT_CACHE[cache_key]
+    strong = _strong_delimited_subject(prompt_text)
+    if strong:
+        return Classification(
+            strong,
+            "regex-delimited",
+            "Strong comma-delimited subject identity found in full prompt",
+        )
+
+    short_prompt = prompt_text[:400].strip()
+    if short_prompt in PROMPT_CACHE:
+        cached = PROMPT_CACHE[short_prompt]
         return Classification(cached.subject, "cache", cached.detail)
 
     system_instruction = (
-        "Task: Identify the primary named person, actor, creator, fictional character, "
-        "username, handle, or LoRA trigger in this image/video description.\n"
+        "Task: Identify the primary person, actor, or character name in this image description.\n"
         "Rules:\n"
-        "1. Return ONLY the subject name or handle, with no explanation.\n"
-        "2. The identity may be one word or multiple words.\n"
-        "3. The identity may appear anywhere in the prompt.\n"
-        "4. The identity does not need to be famous or known to you.\n"
-        "5. Ignore locations, camera terms, clothing, styles, actions, node names, "
-        "model filenames, and descriptive words.\n"
-        "6. Return 'Unsorted' only when there is no identifiable named subject."
+        "1. If a real actor/person is playing a character (e.g. 'Margot Robbie as Harley Quinn'), "
+        "ALWAYS return the real actor's name or character name clearly.\n"
+        "2. Do NOT write sentences. Return ONLY the name (max 3 words).\n"
+        "3. If no specific named person or character is found, return 'Unsorted'."
     )
 
     try:
@@ -375,57 +427,37 @@ def query_ollama(prompt_text, model="llama3.2:3b"):
             model=model,
             messages=[
                 {"role": "system", "content": system_instruction},
-                {"role": "user", "content": f'Prompt: "{prompt_text.strip()}"\nPrimary Name:'},
+                {"role": "user", "content": f'Prompt: "{short_prompt}"\nPrimary Name:'},
             ],
             options={"temperature": 0.0},
             keep_alive="10m",
         )
         raw_result = response["message"]["content"].strip()
 
-        refused = any(bad in raw_result.lower() for bad in [
+        if any(bad in raw_result.lower() for bad in [
             "cannot", "sorry", "assist", "content", "request", "illegal", "sexual"
-        ])
-
-        if refused or raw_result.lower().strip(" .\"'") == "unsorted":
+        ]):
             subject = _fallback_name_from_prompt(prompt_text)
-            source = "regex-fallback" if subject != "Unsorted" else "ollama"
-            detail = (
-                f"Ollama response was refused/filtered: {raw_result[:120]}"
-                if refused else f"Ollama returned: {raw_result[:120]}"
-            )
-            result = Classification(subject, source, detail)
+            result = Classification(subject, "regex-fallback", f"Ollama response was refused/filtered: {raw_result[:120]}")
         else:
             cleaned_result = raw_result.split("\n")[0].strip(" .\"'")
             for prefix in [
                 "the primary name is", "the name is", "name:", "the person is",
-                "the actor is", "the character is", "the creator is",
-                "the handle is", "the username is",
+                "the actor is", "the character is",
             ]:
                 if cleaned_result.lower().startswith(prefix):
                     cleaned_result = cleaned_result[len(prefix):].strip(" :.\"")
-
-            parts = re.split(
-                r"\s+(?:and|&|with)\s+|,|\+",
-                cleaned_result,
-                flags=re.IGNORECASE,
-            )
+            parts = re.split(r"\s+(?:and|&|with)\s+|,|\+", cleaned_result, flags=re.IGNORECASE)
             subject = normalize_entity_name(parts[0].strip() if parts else cleaned_result)
-            result = Classification(
-                subject,
-                "ollama",
-                f"Ollama returned: {raw_result[:120]}",
-            )
-
+            result = Classification(subject, "ollama", f"Ollama returned: {raw_result[:120]}")
     except Exception as exc:
         subject = _fallback_name_from_prompt(prompt_text)
         source = "regex-fallback" if subject != "Unsorted" else "ollama-error"
         result = Classification(subject, source, f"Ollama error: {exc}")
 
-    # Never cache an unresolved result. A later alias/configuration change or a
-    # different classifier outcome in the same run must get another chance.
-    if result.subject != "Unsorted":
-        PROMPT_CACHE[cache_key] = result
+    PROMPT_CACHE[short_prompt] = result
     return result
+
 
 def _filename_subject(filename):
     base = os.path.splitext(filename)[0]
@@ -442,11 +474,7 @@ def determine_subject(filename, filepath, model, target_dir):
     in_unsorted_bucket = parent_folder in {"unsorted", "misc", "miscellaneous"}
 
     if lookup in ALIASES:
-        return Classification(
-            ALIASES[lookup],
-            "alias",
-            f"Alias matched filename '{base_clean}'",
-        )
+        return Classification(ALIASES[lookup], "alias", f"Alias matched filename '{base_clean}'")
 
     filename_is_generic = (
         in_unsorted_bucket
@@ -454,21 +482,29 @@ def determine_subject(filename, filepath, model, target_dir):
         or len(base_clean) <= 2
     )
 
-    # Preserve the production invariant: established canonical names are authoritative.
-    # Only audit a narrow suspicious class: a lowercase one-word subject folder/name,
-    # such as the accidental SmartSave classification "turned".
-    root_name, folder_subject = _canonical_location_parts(filepath, target_dir)
-    suspicious_lowercase_subject = (
-        root_name in CANONICAL_ROOTS
-        and bool(folder_subject)
-        and folder_subject == folder_subject.lower()
-        and "_" not in folder_subject
-        and re.fullmatch(r"[a-z][a-z0-9-]{2,}", folder_subject) is not None
-    )
+    if not filename_is_generic:
+        current_subject = normalize_entity_name(base_clean)
 
-    if not filename_is_generic and not suspicious_lowercase_subject:
+        if _is_suspicious_canonical_subject(filepath, target_dir, filename):
+            prompt, prompt_source, _ = extract_prompt_from_image(filepath, target_dir)
+            if prompt:
+                repaired_subject = _strong_delimited_subject(prompt)
+                if (
+                    repaired_subject
+                    and repaired_subject.lower() != current_subject.lower()
+                ):
+                    return Classification(
+                        repaired_subject,
+                        "canonical-repair",
+                        (
+                            f"Suspicious lowercase canonical subject '{base_clean}' "
+                            f"repaired from deterministic prompt evidence; {prompt_source}"
+                        ),
+                        preferred_index=canonical_index_from_path(filepath),
+                    )
+
         return Classification(
-            normalize_entity_name(base_clean),
+            current_subject,
             "filename",
             f"Used existing filename '{base_clean}'",
         )
@@ -483,26 +519,16 @@ def determine_subject(filename, filepath, model, target_dir):
 
     for companion in companion_candidates:
         if os.path.exists(companion):
-            prompt, prompt_source, evidence_path = extract_prompt_from_image(
-                companion, target_dir
-            )
+            prompt, prompt_source, evidence_path = extract_prompt_from_image(companion, target_dir)
             if prompt:
                 prompt_source = f"video companion PNG; {prompt_source}"
                 evidence_path = evidence_path or companion
                 break
 
     if not prompt:
-        prompt, prompt_source, evidence_path = extract_prompt_from_image(
-            filepath, target_dir
-        )
+        prompt, prompt_source, evidence_path = extract_prompt_from_image(filepath, target_dir)
 
     if not prompt:
-        if suspicious_lowercase_subject and not filename_is_generic:
-            return Classification(
-                normalize_entity_name(base_clean),
-                "filename",
-                f"Kept suspicious existing filename '{base_clean}' because no usable prompt metadata was found",
-            )
         return Classification(
             "Unsorted",
             "no-prompt",
@@ -514,15 +540,9 @@ def determine_subject(filename, filepath, model, target_dir):
     if result.detail:
         detail = f"{prompt_source}; {result.detail}" if prompt_source else result.detail
 
-    # A suspicious existing name is changed only if metadata produces a concrete subject.
-    # If recovery is inconclusive, preserve it rather than guessing.
-    if suspicious_lowercase_subject and not filename_is_generic and result.subject == "Unsorted":
-        return Classification(
-            normalize_entity_name(base_clean),
-            "filename",
-            f"Kept suspicious existing filename '{base_clean}' because prompt audit was inconclusive; {detail}",
-        )
-
+    # Preserve a generation number only when the evidence came from an already
+    # canonical SmartSave counterpart. Never inherit a generic source number such
+    # as Misc_00099 or Unsorted_00022 during library migration.
     preferred_index = None
     if evidence_path and os.path.abspath(evidence_path) != os.path.abspath(filepath):
         try:
@@ -537,12 +557,7 @@ def determine_subject(filename, filepath, model, target_dir):
         except Exception:
             preferred_index = None
 
-    return Classification(
-        result.subject,
-        result.source,
-        detail,
-        preferred_index=preferred_index,
-    )
+    return Classification(result.subject, result.source, detail, preferred_index=preferred_index)
 
 def _canonical_location_parts(filepath, target_dir):
     try:
